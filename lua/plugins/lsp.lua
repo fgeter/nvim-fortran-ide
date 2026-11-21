@@ -50,13 +50,30 @@ local servers = {
       -- Only apply Neovim-specific Lua settings when working inside
       -- the Neovim config directory. For other Lua projects, use
       -- the project's own .luarc.json instead.
-      if client.workspace_folders then
-        local path = client.workspace_folders[1].name
-        if path ~= vim.fn.stdpath('config')
-          and (vim.uv.fs_stat(path .. '/.luarc.json')
-            or vim.uv.fs_stat(path .. '/.luarc.jsonc')) then
-          return
-        end
+      local path = client.workspace_folders and client.workspace_folders[1].name
+      local in_config = path ~= nil
+        and vim.uv.fs_realpath(path) == vim.uv.fs_realpath(vim.fn.stdpath('config'))
+      if path and not in_config
+        and (vim.uv.fs_stat(path .. '/.luarc.json')
+          or vim.uv.fs_stat(path .. '/.luarc.jsonc')) then
+        return
+      end
+
+      -- Library: the nvim config gets every runtime dir (Neovim's own Lua
+      -- plus all plugins), for completion on plugin APIs. Anywhere else —
+      -- e.g. a project's .nvim.lua — only $VIMRUNTIME: vim.* still
+      -- completes, and lua_ls does not read ~50 plugins on every start
+      -- (that was the long "Loading workspace" on a slower machine).
+      local library
+      if in_config then
+        -- list_extend, not tbl_extend: on two lists tbl_extend
+        -- overwrites entries 1 and 2 instead of appending.
+        library = vim.list_extend(vim.api.nvim_get_runtime_file('', true), {
+          '${3rd}/luv/library',
+          '${3rd}/busted/library',
+        })
+      else
+        library = { vim.env.VIMRUNTIME, '${3rd}/luv/library' }
       end
 
       client.config.settings.Lua = vim.tbl_deep_extend('force',
@@ -64,13 +81,7 @@ local servers = {
           runtime  = { version = 'LuaJIT', path = { 'lua/?.lua', 'lua/?/init.lua' } },
           workspace = {
             checkThirdParty = false,
-            -- list_extend, not tbl_extend: on two lists tbl_extend
-            -- overwrites entries 1 and 2 instead of appending.
-            library = vim.list_extend(
-              vim.api.nvim_get_runtime_file('', true), {
-                '${3rd}/luv/library',
-                '${3rd}/busted/library',
-              }),
+            library = library,
           },
         })
     end,
