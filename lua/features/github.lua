@@ -12,6 +12,10 @@
 --   Gf  Open this file on GitHub       (at the cursor line / selection)
 --   Gy  Copy GitHub link to this line  (or selection)
 --   Gp  Pull requests…   Gv  This branch's pull request   GP  Create PR…
+--       (GP targets the same-named branch in gh's default repo when one
+--        exists; with a swat-model remote or `git config pr.sourcebase`,
+--        it stops unless that branch was created from swat-model dev, and
+--        offers [Y/n] to create a missing one from the latest swat-model dev)
 --   Gs  Issues…          GI  New issue…
 --   Ga  Actions: recent workflow runs…
 --   GA  GitHub account / sign in
@@ -439,10 +443,144 @@ local function branch_pr()
   end, repo_root())
 end
 
+-- The ref a PR's base branch must have been cut from, for the atomic-PR
+-- workflow (fork fix/x -> PR -> CSU-OWSI fix/x, which must start from
+-- swat-model dev, not CSU-OWSI main).  `git config pr.sourcebase <ref>`
+-- sets it per clone; otherwise <remote>/dev for a remote pointing at
+-- swat-model/swatplus.  nil = no such workflow in this repository.
+local function pr_source_base(root)
+  local set = git({ 'config', '--get', 'pr.sourcebase' }, root)
+  if set and set ~= '' then
+    local remote = set:match('^([^/]+)/')
+    return { ref = set, remote = remote, branch = remote and set:sub(#remote + 2) }
+  end
+  for line in (git({ 'remote', '-v' }, root) or ''):gmatch('[^\n]+') do
+    local name, url = line:match('^(%S+)%s+(%S+)%s+%(fetch%)')
+    if url and url:match('github%.com[:/]swat%-model/swatplus') then
+      return { ref = name .. '/dev', remote = name, branch = 'dev' }
+    end
+  end
+end
+
 local function create_pr()
   if not need_github() then return end
-  -- gh's own prompts (title, body, base; offers to push the branch).
-  terminal({ 'gh', 'pr', 'create' }, 'create pull request')
+  local root = repo_root()
+  local branch = git({ 'branch', '--show-current' }, root)
+  if not branch or branch == '' then warn('Not on a branch (detached HEAD)') return end
+  local function go(base)
+    local cmd = { 'gh', 'pr', 'create' }
+    if base then vim.list_extend(cmd, { '--base', base }) end
+    terminal(cmd, 'create pull request')
+  end
+
+  run({ 'gh', 'repo', 'set-default', '--view' }, function(_, slug)
+    slug = vim.trim(slug or '')
+    if slug == '' then go() return end          -- no default repo: gh asks
+    local url = 'https://github.com/' .. slug .. '.git'
+    local src = pr_source_base(root)
+    info(('Checking %s for a branch named %s …'):format(slug, branch))
+    run({ 'git', 'ls-remote', '--heads', url, 'refs/heads/' .. branch }, function(ok, out, err)
+      if not ok then warn('Could not reach ' .. slug .. ': ' .. err) return end
+      if vim.trim(out) == '' then
+        if src then
+          local function stop(why)
+            vim.notify(('STOPPED: %s\n\n'
+              .. 'To create %s:%s by hand, from the latest %s:\n'
+              .. '  git fetch %s %s && git push %s %s:refs/heads/%s\n\n'
+              .. 'A PR to the default branch is not part of this workflow.')
+              :format(why, slug, branch, src.ref, src.remote, src.branch, url, src.ref, branch),
+              vim.log.levels.ERROR, { title = 'GitHub' })
+          end
+          -- The new base is the LATEST src.ref.  The PR still shows only this
+          -- branch's own commits (the older dev commits it started from are
+          -- all in the base), and any conflict with newer dev shows up on it.
+          run({ 'git', 'fetch', '--no-tags', src.remote, src.branch }, function(okf, _, errf)
+            if not okf then stop('could not fetch ' .. src.ref .. ': ' .. errf) return end
+            local start = git({ 'rev-parse', src.ref }, root)
+            local fork = git({ 'merge-base', src.ref, 'HEAD' }, root)
+            if not (start and fork) then stop(('%s has no branch %s, and %s shares no history with %s.')
+              :format(slug, branch, branch, src.ref)) return end
+            local nmine = git({ 'rev-list', '--count', '--no-merges', src.ref .. '..HEAD' }, root) or '?'
+            if nmine == '0' then
+              warn(('%s has no commits beyond %s, so there is nothing to send; no branch created')
+                :format(branch, src.ref))
+              return
+            end
+            local behind = tonumber(git({ 'rev-list', '--count', fork .. '..' .. src.ref }, root) or '') or 0
+            local note = behind == 0 and ''
+              or ('\n  Note: %s started %d commit(s) behind %s, so the PR merges your fix with code'
+                .. ' it was not tested on.'):format(branch, behind, src.ref)
+            vim.ui.input({ prompt = ('%s has no branch %s.%s\nCreate it from the latest %s (%s); '
+                .. 'this PR then carries %s commit(s). Continue? [Y/n] ')
+                :format(slug, branch, note, src.ref, start:sub(1, 7), nmine) }, function(ans)
+              if ans == nil or not (ans == '' or ans:match('^%s*[Yy]')) then
+                info('Cancelled; no branch created, no pull request opened')
+                return
+              end
+              info(('Creating %s:%s at %s …'):format(slug, branch, start:sub(1, 7)))
+              run({ 'git', 'push', url, start .. ':refs/heads/' .. branch }, function(okp, _, errp)
+                if not okp then stop('could not create the branch: ' .. errp) return end
+                run({ 'git', 'ls-remote', '--heads', url, 'refs/heads/' .. branch }, function(okv, outv)
+                  if not okv or not vim.startswith(vim.trim(outv), start) then
+                    stop('created the branch, but it does not point at ' .. start:sub(1, 7)) return
+                  end
+                  info(('PR base: %s:%s, created from %s at %s ✓\nThis PR carries %s commit(s).')
+                    :format(slug, branch, src.ref, start:sub(1, 7), nmine))
+                  go(branch)
+                end, root)
+              end, root)
+            end)
+          end, root)
+          return
+        end
+        warn(('%s has no branch %s; the PR will target its default branch'):format(slug, branch))
+        go()
+        return
+      end
+      if not src then
+        info(('PR base: %s:%s (same name as this branch)'):format(slug, branch))
+        go(branch)
+        return
+      end
+      -- The base branch exists: it must hold nothing but src.ref's commits
+      -- and this branch's own (earlier rounds of the same fix).
+      info(('Fetching %s and %s:%s …'):format(src.ref, slug, branch))
+      run({ 'git', 'fetch', '--no-tags', src.remote, src.branch }, function(ok2, _, err2)
+        if not ok2 then
+          vim.notify('STOPPED: could not fetch ' .. src.ref .. ': ' .. err2, vim.log.levels.ERROR, { title = 'GitHub' })
+          return
+        end
+        local tmp = 'refs/nvim-pr/base'
+        run({ 'git', 'fetch', '--no-tags', url, '+refs/heads/' .. branch .. ':' .. tmp }, function(ok3, _, err3)
+          if not ok3 then
+            vim.notify('STOPPED: could not fetch ' .. slug .. ':' .. branch .. ': ' .. err3,
+              vim.log.levels.ERROR, { title = 'GitHub' })
+            return
+          end
+          local foreign = git({ 'rev-list', '--no-merges', tmp, '^' .. src.ref, '^HEAD' }, root) or '?'
+          local nforeign = foreign == '' and 0 or select(2, foreign:gsub('\n', '')) + 1
+          local nmine = tonumber(git({ 'rev-list', '--count', '--no-merges', 'HEAD', '^' .. src.ref, '^' .. tmp }, root) or '')
+          local sample = git({ 'log', '--oneline', '-5', '--no-merges', tmp, '^' .. src.ref, '^HEAD' }, root) or ''
+          git({ 'update-ref', '-d', tmp }, root)
+          if foreign == '?' or nforeign > 0 then
+            vim.notify(('STOPPED: %s:%s was not created from %s.\n\n'
+              .. 'It has %s commit(s) that are neither in %s nor on your branch, so a PR\n'
+              .. 'from it to swat-model would not be atomic (or would carry old history).\n'
+              .. 'First of them:\n%s\n\n'
+              .. 'Delete it on GitHub and recreate it from the latest %s with:\n'
+              .. '  git fetch %s %s && git push %s %s:refs/heads/%s')
+              :format(slug, branch, src.ref, tostring(nforeign), src.ref, sample, src.ref,
+                src.remote, src.branch, url, src.ref, branch),
+              vim.log.levels.ERROR, { title = 'GitHub' })
+            return
+          end
+          info(('PR base: %s:%s, created from %s ✓\nThis PR carries %s commit(s).')
+            :format(slug, branch, src.ref, nmine and tostring(nmine) or '?'))
+          go(branch)
+        end, root)
+      end, root)
+    end, root)
+  end, root)
 end
 
 local function issues()
