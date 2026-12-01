@@ -544,6 +544,28 @@ local function show_branch_parent(branch)
   local out = {}
   local function add(s) out[#out + 1] = s end
 
+  -- 0. upstream (what pull/push use), with the remote's repository
+  local up = git_lines({ 'rev-parse', '--abbrev-ref', '--symbolic-full-name', branch .. '@{upstream}' })
+  up = up and up[1]
+  if up then
+    local remote = git_lines({ 'config', '--get', 'branch.' .. branch .. '.remote' })
+    local url = remote and git_lines({ 'remote', 'get-url', remote[1] })
+    local repo = url and url[1]:gsub('%.git$', ''):match('([^/:]+/[^/:]+)$')
+    local mine, theirs = ahead_behind(ref, 'refs/remotes/' .. up)
+    local state
+    if not mine then state = 'gone on the remote (deleted?)'
+    elseif mine == 0 and theirs == 0 then state = 'in sync'
+    else state = ('%d to push, %d to pull'):format(mine, theirs) end
+    add(('Upstream:         %s%s  (%s)'):format(up, repo and (' = ' .. repo) or '', state))
+  else
+    local same = git_lines({ 'for-each-ref', '--format=%(refname:short)', 'refs/remotes/*/' .. branch })
+    if same and #same > 0 then
+      add('Upstream:         none set (but ' .. table.concat(same, ', ') .. ' exists)')
+    else
+      add('Upstream:         none (not pushed yet)')
+    end
+  end
+
   -- 1. recorded
   local rec = git_lines({ 'config', '--get', 'branch.' .. branch .. '.parent' })
   rec = rec and rec[1]
