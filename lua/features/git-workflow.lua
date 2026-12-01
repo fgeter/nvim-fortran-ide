@@ -427,11 +427,18 @@ vim.api.nvim_create_autocmd('DirChanged', {
 local function git_create_branch()
   if not is_git_repo() then return end
   git_ui_busy = true
-  vim.ui.input({ prompt = 'New branch name: ' }, function(name)
+  -- Git doesn't remember what a branch was cut from (the reflog says only
+  -- "Created from HEAD"), so record it: branch.<name>.parent. Git moves or
+  -- removes the whole branch.<name> section on `branch -m` / `branch -d`.
+  local parent = current_branch(true)
+  vim.ui.input({ prompt = 'New branch name (from ' .. (parent ~= '' and parent or 'HEAD') .. '): ' }, function(name)
     git_ui_busy = false
     if not name or name == '' then return end
     local out = vim.fn.system('git checkout -b ' .. vim.fn.shellescape(name) .. ' 2>&1')
     if vim.v.shell_error == 0 then
+      if parent ~= '' then
+        vim.fn.system({ 'git', 'config', 'branch.' .. name .. '.parent', parent })
+      end
       vim.g.git_branch = name
       vim.notify('Created and switched to: ' .. name, vim.log.levels.INFO)
       checktime_all_buffers()
@@ -499,6 +506,191 @@ local function delete_branch()
         end
       end
     end)
+end
+
+-- ── branch parent (<leader>gi / gI) ──────────────────────────
+-- Git stores no "parent branch". Three sources, most to least direct:
+--   1. branch.<name>.parent — recorded by <leader>gb (or set by hand);
+--   2. the reflog's creation entry, when it names a branch ("Created from
+--      dev"; `git switch -c x dev`). "Created from HEAD" tells nothing;
+--   3. history: among all local and remote-tracking branches, the one whose
+--      tip is the closest ancestor of this branch (fewest commits on this
+--      branch since). Branches already containing this one (children, or
+--      where it was merged) are listed apart: they can't be its parent.
+local function git_lines(args)
+  local r = vim.system(vim.list_extend({ 'git' }, args), { text = true }):wait()
+  if r.code ~= 0 then return nil end
+  local t = {}
+  for l in (r.stdout or ''):gmatch('[^\n]+') do t[#t + 1] = l end
+  return t
+end
+
+local function ahead_behind(a, b)   -- commits only in a, only in b
+  local o = git_lines({ 'rev-list', '--left-right', '--count', a .. '...' .. b })
+  if not o or not o[1] then return nil end
+  local l, r = o[1]:match('^(%d+)%s+(%d+)$')
+  return tonumber(l), tonumber(r)
+end
+
+local function names_list(t, max)
+  max = max or 6
+  local s = table.concat(vim.list_slice(t, 1, max), ', ')
+  if #t > max then s = s .. (' (+%d more)'):format(#t - max) end
+  return s
+end
+
+local function show_branch_parent(branch)
+  local ref = 'refs/heads/' .. branch
+  local out = {}
+  local function add(s) out[#out + 1] = s end
+
+  -- 1. recorded
+  local rec = git_lines({ 'config', '--get', 'branch.' .. branch .. '.parent' })
+  rec = rec and rec[1]
+  if rec then
+    local pb, mine = ahead_behind(rec, ref)
+    if pb then
+      add(('Recorded parent:  %s  (%s has %d commit(s) of its own; %s has %d newer)')
+        :format(rec, branch, mine, rec, pb))
+    else
+      add('Recorded parent:  ' .. rec .. '  (no longer exists)')
+    end
+  else
+    add('Recorded parent:  none (branch not created with <leader>gb)')
+  end
+
+  -- 2. reflog
+  local rl = git_lines({ 'reflog', 'show', '--date=format:%Y-%m-%d %H:%M',
+    '--format=%gd%x09%gs', ref }) or {}
+  if #rl > 0 then
+    local gd, gs = rl[#rl]:match('^(.-)\t(.*)$')
+    local when = gd and gd:match('@{(.-)}') or '?'
+    local from = gs and gs:match('^branch: Created from (.+)$')
+    if from and from:match('^%x+$') and #from >= 40 then from = from:sub(1, 9) end
+    if from and from ~= 'HEAD' then
+      add(('Created from:     %s  (%s)'):format(from, when))
+    elseif from then
+      add(('Created:          %s, from whatever was checked out (reflog says only "HEAD")'):format(when))
+    else
+      add(('Oldest reflog:    %s  %s'):format(when, gs or ''))
+    end
+  end
+
+  -- 3. history
+  local refs = git_lines({ 'for-each-ref', '--format=%(objectname) %(refname)',
+    'refs/heads', 'refs/remotes' }) or {}
+  local by_hash, order = {}, {}
+  for _, l in ipairs(refs) do
+    local h, full = l:match('^(%x+) (.+)$')
+    if full and not full:match('/HEAD$') then
+      local short, remote = full:match('^refs/heads/(.+)$'), false
+      if not short then short, remote = full:match('^refs/remotes/(.+)$'), true end
+      local same = short == branch or (remote and short:match('^[^/]+/(.+)$') == branch)
+      if short and not same then
+        if not by_hash[h] then by_hash[h] = { local_ = {}, remote = {} }; order[#order + 1] = h end
+        table.insert(remote and by_hash[h].remote or by_hash[h].local_, short)
+      end
+    end
+  end
+  -- Every branch that shares the nearest fork point is a candidate (a branch
+  -- cut from dev, when dev has since moved on, ties with every other branch
+  -- that also passed through that commit). Local branches first, then by how
+  -- little each has moved on since: (+0) means its tip IS the fork point.
+  local cands, best_mine, contains = {}, math.huge, {}
+  for _, h in ipairs(order) do
+    local theirs, mine = ahead_behind(h, ref)
+    if theirs then
+      if mine == 0 and theirs > 0 then
+        vim.list_extend(contains, by_hash[h].local_)
+        vim.list_extend(contains, by_hash[h].remote)
+      else
+        if mine < best_mine then best_mine = mine end
+        for _, n in ipairs(by_hash[h].local_) do cands[#cands + 1] = { n = n, mine = mine, theirs = theirs, loc = 1, h = h } end
+        for _, n in ipairs(by_hash[h].remote) do cands[#cands + 1] = { n = n, mine = mine, theirs = theirs, loc = 2, h = h } end
+      end
+    end
+  end
+  local best = vim.tbl_filter(function(c) return c.mine == best_mine end, cands)
+  table.sort(best, function(a, b)
+    if a.loc ~= b.loc then return a.loc < b.loc end
+    if a.theirs ~= b.theirs then return a.theirs < b.theirs end
+    return a.n < b.n
+  end)
+  if #best > 0 then
+    local mb = git_lines({ 'merge-base', best[1].h, ref })
+    local fp = mb and git_lines({ 'log', '-1', '--date=short', '--format=%h %ad %s', mb[1] })
+    add(('Forked at:        %s'):format(fp and fp[1] or '?'))
+    add(('                  %s has %d commit(s) of its own since then'):format(branch, best_mine))
+    local labels = vim.tbl_map(function(c)
+      return c.theirs > 0 and ('%s (+%d)'):format(c.n, c.theirs) or c.n
+    end, best)
+    add('Branches with that commit: ' .. names_list(labels, 8))
+    add('                  (+N = commits that branch has added since)')
+  else
+    add('Forked at:        no other branch shares history with it')
+  end
+  if #contains > 0 then
+    add('Already contain it: ' .. names_list(contains))
+  end
+  -- A float that stays until dismissed (a notification vanishes too soon to
+  -- read). Close: q, Esc or Enter, or by leaving the window.
+  out[#out + 1] = ''
+  out[#out + 1] = 'q / Esc / Enter: close'
+  local width = 0
+  for _, l in ipairs(out) do width = math.max(width, vim.fn.strdisplaywidth(l)) end
+  width = math.min(width + 1, vim.o.columns - 4)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, out)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].bufhidden = 'wipe'
+  local rows = 0
+  for _, l in ipairs(out) do rows = rows + math.max(1, math.ceil(vim.fn.strdisplaywidth(l) / width)) end
+  local h = math.min(rows, vim.o.lines - 4)
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = 'editor', style = 'minimal', border = 'rounded',
+    width = width, height = h,
+    row = math.max(1, math.floor((vim.o.lines - h) / 2) - 1),
+    col = math.max(0, math.floor((vim.o.columns - width - 2) / 2)),
+    title = ' Parent of ' .. branch .. ' ', title_pos = 'center',
+  })
+  vim.wo[win].wrap = true
+  local ns = vim.api.nvim_create_namespace('git-branch-parent')
+  for i, l in ipairs(out) do
+    local e = l:find(':', 1, true)
+    if e and l:match('^%u') then
+      vim.api.nvim_buf_set_extmark(buf, ns, i - 1, 0, { end_col = e, hl_group = 'Title' })
+    elseif l:match('^%s') or l:match('^q / Esc') then
+      vim.api.nvim_buf_set_extmark(buf, ns, i - 1, 0, { end_col = #l, hl_group = 'Comment' })
+    end
+  end
+  local function close() if vim.api.nvim_win_is_valid(win) then vim.api.nvim_win_close(win, true) end end
+  local o = { buffer = buf, nowait = true, silent = true }
+  for _, k in ipairs({ 'q', '<Esc>', '<CR>' }) do vim.keymap.set({ 'n', 'i' }, k, close, o) end
+  vim.api.nvim_create_autocmd('WinLeave', { buffer = buf, once = true, callback = close })
+  -- Typing (Vim keys off) must not land in a file window: stay in normal mode here.
+  vim.cmd('stopinsert')
+end
+
+local function branch_parent_current()
+  if not is_git_repo() then return end
+  local b = current_branch(true)
+  if b == '' then vim.notify('Detached HEAD: no branch', vim.log.levels.WARN); return end
+  show_branch_parent(b)
+end
+
+local function branch_parent_pick()
+  if not is_git_repo() then return end
+  local current = current_branch(true)
+  local branches = list_branches(false)
+  table.sort(branches, function(a, b)
+    if a == current then return true elseif b == current then return false end
+    return a < b
+  end)
+  git_ui_busy = true
+  vim.ui.select(branches, { prompt = 'Show the parent of branch:' }, function(choice)
+    git_ui_busy = false
+    if choice then show_branch_parent(choice) end
+  end)
 end
 
 local function merge_branch()
@@ -642,6 +834,8 @@ vim.keymap.set('n', '<leader>gP', with_remote_check(git_push),          { desc =
 vim.keymap.set('n', '<leader>gs', with_remote_check(switch_branch),     { desc = 'Git: switch branch' })
 vim.keymap.set('n', '<leader>gd', with_remote_check(delete_branch),     { desc = 'Git: delete branch' })
 vim.keymap.set('n', '<leader>gm', with_remote_check(merge_branch),      { desc = 'Git: merge branch' })
+vim.keymap.set('n', '<leader>gi', branch_parent_current,               { desc = "Git: this branch's parent" })
+vim.keymap.set('n', '<leader>gI', branch_parent_pick,                  { desc = 'Git: parent of a branch…' })
 vim.keymap.set('n', '<leader>gf', with_remote_check(diff_file_against_ref), { desc = 'Git: diff current file against branch/ref (diffview; do/dp to pull hunks)' })
 vim.keymap.set('n', '<leader>gv', with_remote_check(review_changes_against_ref), { desc = 'Git: review all changes against branch/ref (diffview)' })
 vim.keymap.set('n', '<leader>gw', with_remote_check(review_working_tree), { desc = 'Git: review working-tree changes (diffview)' })

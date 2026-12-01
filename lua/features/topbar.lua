@@ -310,6 +310,8 @@ local MENUS = {
       { key = 'gb', label = 'Create branch' },
       { key = 'gs', label = 'Switch branch' },
       { key = 'gm', label = 'Merge branch' },
+      { key = 'gi', label = "This branch's parent" },
+      { key = 'gI', label = 'Parent of a branch…' },
       { key = 'gd', label = 'Delete branch' },
       { key = 'gw', label = 'Review working-tree changes (diffview)' },
       { key = 'gv', label = 'Review changes against branch/ref (diffview)' },
