@@ -15,7 +15,9 @@
 --       (GP targets the same-named branch in gh's default repo when one
 --        exists; with a swat-model remote or `git config pr.sourcebase`,
 --        it stops unless that branch was created from swat-model dev, and
---        offers [Y/n] to create a missing one from the latest swat-model dev)
+--        offers [Y/n] to create a missing one from the latest swat-model dev;
+--        the title and description then open in a buffer to edit: :wq, then
+--        confirm, sends it; :q! cancels)
 --   Gs  Issues…          GI  New issue…
 --   Ga  Actions: recent workflow runs…
 --   GA  GitHub account / sign in
@@ -462,19 +464,107 @@ local function pr_source_base(root)
   end
 end
 
+-- GP's last step: the title and description open in a buffer, drafted
+-- from the commits.  Nothing is sent until the draft is saved and closed
+-- (:wq) and the send is confirmed; :q! or an empty title cancels.
+local function pr_draft(root, branch, slug, base, src)
+  local origin = github_remote(root)
+  local owner = origin and origin.slug:match('^[^/]+')
+  if not owner then warn('origin is not a GitHub repository; cannot name the PR head') return end
+  local up = git({ 'rev-parse', '--abbrev-ref', '--symbolic-full-name', branch .. '@{upstream}' }, root)
+  if not up then warn(branch .. ' is not pushed yet: push it first, then GP again') return end
+  local ahead = git({ 'rev-list', '--count', up .. '..HEAD' }, root)
+  if ahead ~= '0' then
+    warn(('%s has %s commit(s) not pushed to %s: push first, then GP again'):format(branch, ahead or '?', up))
+    return
+  end
+
+  -- Draft: one commit → its subject and body; several → branch name + subjects.
+  local range = src and { src.ref .. '..HEAD' } or { '-1', 'HEAD' }
+  local shas = vim.split(git(vim.list_extend({ 'log', '--no-merges', '--reverse', '--format=%H' }, range), root) or '',
+    '\n', { trimempty = true })
+  local lines
+  if #shas == 1 then
+    lines = { git({ 'log', '-1', '--format=%s', shas[1] }, root) or branch, '' }
+    vim.list_extend(lines, vim.split(git({ 'log', '-1', '--format=%b', shas[1] }, root) or '', '\n'))
+  else
+    lines = { branch, '' }
+    for _, sha in ipairs(shas) do
+      table.insert(lines, '- ' .. (git({ 'log', '-1', '--format=%s', sha }, root) or sha))
+    end
+  end
+  local where = ('%s:%s ← %s:%s'):format(slug, base or '(default branch)', owner, branch)
+
+  local open
+  local function send(title, body)
+    vim.ui.select({ 'Create pull request', 'Create as draft PR', 'Edit again', 'Cancel' },
+      { prompt = ('PR %s  "%s"'):format(where, title) }, function(choice)
+        if choice == 'Edit again' then
+          local again = { title, '' }
+          open(vim.list_extend(again, body))
+          return
+        end
+        if choice ~= 'Create pull request' and choice ~= 'Create as draft PR' then
+          info('Pull request cancelled; nothing sent')
+          return
+        end
+        local bodyfile = vim.fn.tempname() .. '_PR_body.md'
+        vim.fn.writefile(body, bodyfile)
+        local cmd = { 'gh', 'pr', 'create', '--repo', slug, '--head', owner .. ':' .. branch,
+          '--title', title, '--body-file', bodyfile }
+        if base then vim.list_extend(cmd, { '--base', base }) end
+        if choice == 'Create as draft PR' then table.insert(cmd, '--draft') end
+        terminal(cmd, 'create pull request', function() os.remove(bodyfile) end)
+      end)
+  end
+
+  open = function(text)
+    local file = vim.fn.tempname() .. '_PR.md'
+    vim.fn.writefile(text, file)
+    vim.cmd('tabnew ' .. vim.fn.fnameescape(file))
+    local buf = vim.api.nvim_get_current_buf()
+    vim.bo[buf].bufhidden = 'wipe'
+    vim.bo[buf].filetype = 'markdown'
+    vim.wo.winbar = (' PR %s   │  line 1 = title, the rest = description   │  :wq to send (asks first)   :q! to cancel')
+      :format((where:gsub('%%', '%%%%')))
+    info(('Edit the pull request for %s\nLine 1 is the title; the rest is the description.\n'
+      .. ':wq to send (you are asked to confirm), :q! to cancel.'):format(where))
+    local saved = false
+    vim.api.nvim_create_autocmd('BufWritePost', { buffer = buf, callback = function() saved = true end })
+    vim.api.nvim_create_autocmd('BufWipeout', { buffer = buf, once = true, callback = function()
+      vim.schedule(function()
+        local ok, t = pcall(vim.fn.readfile, file)
+        os.remove(file)
+        if not (saved and ok) then info('Pull request cancelled (draft not saved); nothing sent') return end
+        while #t > 0 and vim.trim(t[1]) == '' do table.remove(t, 1) end
+        local title = vim.trim(table.remove(t, 1) or '')
+        if title == '' then info('Empty title: pull request cancelled; nothing sent') return end
+        while #t > 0 and vim.trim(t[1]) == '' do table.remove(t, 1) end
+        while #t > 0 and vim.trim(t[#t]) == '' do table.remove(t) end
+        send(title, t)
+      end)
+    end })
+  end
+
+  open(lines)
+end
+
 local function create_pr()
   if not need_github() then return end
   local root = repo_root()
   local branch = git({ 'branch', '--show-current' }, root)
   if not branch or branch == '' then warn('Not on a branch (detached HEAD)') return end
+  local target = ''
   local function go(base)
-    local cmd = { 'gh', 'pr', 'create' }
+    if target ~= '' then pr_draft(root, branch, target, base, pr_source_base(root)) return end
+    local cmd = { 'gh', 'pr', 'create' }          -- no default repo: gh asks for everything
     if base then vim.list_extend(cmd, { '--base', base }) end
     terminal(cmd, 'create pull request')
   end
 
   run({ 'gh', 'repo', 'set-default', '--view' }, function(_, slug)
     slug = vim.trim(slug or '')
+    target = slug
     if slug == '' then go() return end          -- no default repo: gh asks
     local url = 'https://github.com/' .. slug .. '.git'
     local src = pr_source_base(root)
