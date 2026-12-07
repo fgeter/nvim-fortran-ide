@@ -34,6 +34,10 @@ local function activate()
       -- 'default' preset: <C-y> accepts, <C-n>/<C-p> navigate,
       -- <C-e> dismisses, <C-k> shows signature help.
       preset = 'default',
+      -- Alt+/ does what <C-space> does (open the list, then toggle docs).
+      -- tmux's prefix is Ctrl+Space, so inside tmux <C-space> never reaches
+      -- nvim; Alt+/ is unbound in Hyprland, Ghostty and tmux. 2026-12-07.
+      ['<M-/>'] = { 'show', 'show_documentation', 'hide_documentation' },
     },
 
     appearance = {
