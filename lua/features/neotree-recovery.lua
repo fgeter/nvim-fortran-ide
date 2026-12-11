@@ -53,7 +53,15 @@ vim.api.nvim_create_autocmd('WinClosed', {
             and (closed_buf == nil or b.bufnr ~= closed_buf)
       end, vim.fn.getbufinfo({ buflisted = 1 }))
 
-      if #candidates == 0 then return end  -- no buffers left → Neovim can quit
+      -- if #candidates == 0 then return end  -- no buffers left → Neovim can quit
+      -- No file buffers left: quit. Returning left neo-tree + the topbar
+      -- carrier open, and the carrier counts neo-tree as an editor window,
+      -- so :wq on the only file (git commit, a PR draft) kept Neovim running.
+      -- confirm: still asks about any unsaved (e.g. unlisted) buffer.
+      if #candidates == 0 then
+        vim.cmd('confirm qall')
+        return
+      end
 
       -- Reopen editor window to the right of the neo-tree panel. Split
       -- from neo-tree itself, never from the tab-strip carrier.
