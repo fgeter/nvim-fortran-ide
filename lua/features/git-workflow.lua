@@ -241,6 +241,14 @@ end
 -- Push: async for the same reason as pull
 local function git_push()
   if not is_git_repo() then return end
+  -- dev and main are shared branches: ask first, No is the default (<CR> = No).
+  local branch = vim.trim(vim.fn.system({ 'git', 'branch', '--show-current' }))
+  if branch == 'dev' or branch == 'main' then
+    local up = vim.trim(vim.fn.system({ 'git', 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}' }))
+    if vim.v.shell_error ~= 0 or up == '' then up = 'origin/' .. branch end
+    local answer = vim.fn.confirm(('You are on %s. Push it to %s?'):format(branch, up), '&yes\n&No', 2, 'Warning')
+    if answer ~= 1 then vim.notify('Push cancelled; nothing pushed', vim.log.levels.INFO) return end
+  end
   vim.notify('Pushing…', vim.log.levels.INFO)
   vim.system({ 'git', 'push' }, {}, function(result)
     vim.schedule(function()
