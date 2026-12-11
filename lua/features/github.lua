@@ -18,6 +18,8 @@
 --        offers [Y/n] to create a missing one from the latest swat-model dev;
 --        the title and description then open in a buffer to edit: :wq, then
 --        confirm, sends it; :q! cancels)
+--       (with `git config pr.pushonly true` in a clone, GP instead just
+--        pushes the branch to origin and opens no PR; refuses dev/main)
 --   Gs  Issues…          GI  New issue…
 --   Ga  Actions: recent workflow runs…
 --   GA  GitHub account / sign in
@@ -554,6 +556,21 @@ local function create_pr()
   local root = repo_root()
   local branch = git({ 'branch', '--show-current' }, root)
   if not branch or branch == '' then warn('Not on a branch (detached HEAD)') return end
+
+  -- Push-only clones (`git config pr.pushonly true`, e.g. the CSU-OWSI clone,
+  -- where Olaf opens the PRs): GP pushes the branch to origin and stops.
+  if git({ 'config', '--bool', '--get', 'pr.pushonly' }, root) == 'true' then
+    if branch == 'dev' or branch == 'main' then
+      warn(('GP pushes feature branches only; not pushing %s'):format(branch)) return
+    end
+    info(('Pushing %s to origin …'):format(branch))
+    run({ 'git', 'push', '-u', 'origin', branch }, function(ok, _, err)
+      if ok then info(('Pushed %s to origin. No PR is opened here: Olaf opens the PRs.'):format(branch))
+      else warn('Push failed: ' .. err) end
+    end, root)
+    return
+  end
+
   local target = ''
   local function go(base)
     if target ~= '' then pr_draft(root, branch, target, base, pr_source_base(root)) return end
