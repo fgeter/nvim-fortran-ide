@@ -558,14 +558,15 @@ local function create_pr()
   if not branch or branch == '' then warn('Not on a branch (detached HEAD)') return end
 
   -- Push-only clones (`git config pr.pushonly true`, e.g. the CSU-OWSI clone,
-  -- where Olaf opens the PRs): GP pushes the branch to origin and stops.
+  -- where PRs are opened and merged with owsi-pr-merge): GP pushes the branch
+  -- to origin and stops.
   if git({ 'config', '--bool', '--get', 'pr.pushonly' }, root) == 'true' then
     if branch == 'dev' or branch == 'main' then
       warn(('GP pushes feature branches only; not pushing %s'):format(branch)) return
     end
     info(('Pushing %s to origin …'):format(branch))
     run({ 'git', 'push', '-u', 'origin', branch }, function(ok, _, err)
-      if ok then info(('Pushed %s to origin. No PR is opened here: Olaf opens the PRs.'):format(branch))
+      if ok then info(('Pushed %s to origin. No PR opened here: run owsi-pr-merge %s to open and merge one.'):format(branch, branch))
       else warn('Push failed: ' .. err) end
     end, root)
     return
