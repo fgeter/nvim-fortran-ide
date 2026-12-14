@@ -31,9 +31,14 @@ local function activate()
 
   require('blink.cmp').setup {
     keymap = {
-      -- 'default' preset: <C-y> accepts, <C-n>/<C-p> navigate,
-      -- <C-e> dismisses, <C-k> shows signature help.
-      preset = 'default',
+      -- 'super-tab' preset (the usual editor convention; "super" is not the
+      -- Super key): <Tab> accepts the highlighted item, else jumps to the
+      -- next snippet field, else inserts a tab; <S-Tab> jumps back a snippet
+      -- field; <Up>/<Down> or <C-n>/<C-p> move through the list; <C-e>
+      -- closes it; <CR> is always a new line. To type a real tab while the
+      -- list is open, <C-e> first. Was 'default' (<C-y> accepts) until 2026-12-14.
+      -- preset = 'default',
+      preset = 'super-tab',
       -- Alt+/ does what <C-space> does (open the list, then toggle docs).
       -- tmux's prefix is Ctrl+Space, so inside tmux <C-space> never reaches
       -- nvim; Alt+/ is unbound in Hyprland, Ghostty and tmux. 2026-12-07.
