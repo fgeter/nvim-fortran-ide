@@ -28,6 +28,18 @@ require('diffview').setup {
     default      = { winbar_info = true },
     file_history = { winbar_info = true },
   },
+  -- The q mapping below is not discoverable (:q closes only one side, so
+  -- it takes two). diff_buf_win_enter runs right after diffview writes a
+  -- window's winbar (scene/window.lua), so append a right-aligned, dimmed
+  -- hint to it. Windows without winbar_info keep no winbar.
+  hooks = {
+    diff_buf_win_enter = function(_, winid)
+      local wb = vim.wo[winid].winbar
+      if wb ~= '' and not wb:find('q close', 1, true) then
+        vim.wo[winid].winbar = wb .. '%=%#Comment#q close %*'
+      end
+    end,
+  },
   keymaps = {
     -- q closes the whole review tab from anywhere, matching the
     -- lazygit / notification-history convention used elsewhere.
