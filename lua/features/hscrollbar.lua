@@ -161,10 +161,37 @@ local function eligible(winid)
   return true
 end
 
+-- Height of the window's text area. nvim_win_get_height counts a winbar
+-- (diffview sets one), and an overlay that tall, anchored below the winbar,
+-- covered the status line row, which is the horizontal track.
+local function text_height(parent)
+  local info = vim.fn.getwininfo(parent)[1]
+  return math.max(1, (info and info.height) or vim.api.nvim_win_get_height(parent))
+end
+
 local function view_win(parent)
   local vp = viewports[parent]
   if vp and vim.api.nvim_win_is_valid(vp.win) then return vp.win end
   return parent
+end
+
+-- Diff mode (diffview, :diffthis): the windows of a diff scroll together
+-- sideways, so a horizontal drag on either bar moves them all. Returns the
+-- parent first, then the other diff windows of its tab page (no floats,
+-- bars or overlays). Outside diff mode it is just { parent }.
+local function diff_group(parent)
+  local group = { parent }
+  if not vim.api.nvim_win_is_valid(parent) or not vim.wo[parent].diff then
+    return group
+  end
+  local tab = vim.api.nvim_win_get_tabpage(parent)
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if w ~= parent and vim.wo[w].diff and not kind_of[w]
+        and vim.api.nvim_win_get_config(w).relative == '' then
+      group[#group + 1] = w
+    end
+  end
+  return group
 end
 
 local function close_viewport(parent)
@@ -182,7 +209,8 @@ local function place_viewport(parent)
   local vp = viewports[parent]
   if not vp or not vim.api.nvim_win_is_valid(vp.win) then return end
   if not vim.api.nvim_win_is_valid(parent) then close_viewport(parent); return end
-  local ph = math.max(1, vim.api.nvim_win_get_height(parent))
+  -- local ph = math.max(1, vim.api.nvim_win_get_height(parent))
+  local ph = text_height(parent)
   local pw = vim.api.nvim_win_get_width(parent)
   pcall(vim.api.nvim_win_set_config, vp.win, {
     relative = 'win',
@@ -203,7 +231,8 @@ local function ensure_viewport(parent)
     return vp.win
   end
   local buf = vim.api.nvim_win_get_buf(parent)
-  local ph = math.max(1, vim.api.nvim_win_get_height(parent))
+  -- local ph = math.max(1, vim.api.nvim_win_get_height(parent))
+  local ph = text_height(parent)
   local pw = vim.api.nvim_win_get_width(parent)
   creating = true
   local ok, win = pcall(vim.api.nvim_open_win, buf, false, {
@@ -231,6 +260,18 @@ local function ensure_viewport(parent)
   vim.wo[win].statuscolumn   = vim.wo[parent].statuscolumn
   vim.wo[win].list           = vim.wo[parent].list
   vim.wo[win].wrap           = vim.wo[parent].wrap
+  -- A diff window's copy joins the diff (a float can): same filler lines,
+  -- highlighting and closed folds as the window it covers. Not bound: the
+  -- copies are scrolled together by set_leftcol_group, not by scrollbind.
+  if vim.wo[parent].diff then
+    vim.wo[win].diff        = true
+    vim.wo[win].scrollbind  = false
+    vim.wo[win].cursorbind  = false
+    vim.wo[win].foldmethod  = vim.wo[parent].foldmethod
+    vim.wo[win].foldenable  = vim.wo[parent].foldenable
+    vim.wo[win].foldlevel   = vim.wo[parent].foldlevel
+    vim.wo[win].foldcolumn  = vim.wo[parent].foldcolumn
+  end
   vim.wo[win].cursorline     = false
   vim.wo[win].winbar         = ''
   vim.wo[win].scrolloff      = 0
@@ -262,6 +303,18 @@ local function click_viewport(mp)
     or math.max(0, (mp.wincol or 1) - 1)
   local top  = info.topline
   local left = info.leftcol or 0
+  -- The other diff windows' copies go too, and the real windows take the
+  -- column the copies were showing (clamped to their cursor lines).
+  for i, w in ipairs(diff_group(parent)) do
+    local vp = viewports[w]
+    if i > 1 and vp and vim.api.nvim_win_is_valid(vp.win) then
+      local wl = vim.fn.getwininfo(vp.win)[1].leftcol or 0
+      close_viewport(w)
+      vim.api.nvim_win_call(w, function()
+        pcall(vim.fn.winrestview, { leftcol = wl })
+      end)
+    end
+  end
   close_viewport(parent)
   pcall(vim.api.nvim_win_set_cursor, parent, { lnum, col })
   vim.api.nvim_win_call(parent, function()
@@ -567,6 +620,18 @@ local function paint_hbar(parent)
   end
 end
 
+-- Horizontal scroll for the parent and, in diff mode, every other diff
+-- window's copy, to the same leftcol (as 'scrollopt' hor does). Repaints
+-- the other windows' bars; the caller paints the parent's.
+local function set_leftcol_group(parent, leftcol)
+  for i, w in ipairs(diff_group(parent)) do
+    if i == 1 or viewports[w] then
+      set_leftcol(w, leftcol)
+      if i > 1 and hbars[w] then paint_hbar(w) end
+    end
+  end
+end
+
 local function apply_drag_now()
   if not drag or not vim.api.nvim_win_is_valid(drag.win) then return end
   local mp = vim.fn.getmousepos()
@@ -593,7 +658,8 @@ local function apply_drag_now()
     local g = hgeom(drag.win)
     if g.ml <= g.text_w then return end
     local x = x_in_win(drag.win, mp)
-    set_leftcol(drag.win, off_to_value(g.track, g.max_left, x - drag.grab))
+    -- set_leftcol(drag.win, off_to_value(g.track, g.max_left, x - drag.grab))
+    set_leftcol_group(drag.win, off_to_value(g.track, g.max_left, x - drag.grab))
     paint_hbar(drag.win)
   end
 end
@@ -623,7 +689,8 @@ local function raise_viewport(parent)
   local vp = viewports[parent]
   if not vp or not vim.api.nvim_win_is_valid(vp.win) then return end
   if not vim.api.nvim_win_is_valid(parent) then return end
-  local ph = math.max(1, vim.api.nvim_win_get_height(parent))
+  -- local ph = math.max(1, vim.api.nvim_win_get_height(parent))
+  local ph = text_height(parent)
   local pw = vim.api.nvim_win_get_width(parent)
   pcall(vim.api.nvim_win_set_config, vp.win, {
     relative = 'win',
@@ -660,7 +727,10 @@ local function end_drag()
     end
     pcall(vim.api.nvim_set_current_win, parent)
     if kind == 'v' or kind == 'h' then
-      raise_viewport(parent)
+      -- raise_viewport(parent)
+      for _, w in ipairs(kind == 'h' and diff_group(parent) or { parent }) do
+        raise_viewport(w)
+      end
       if kind == 'v' and vbars[parent] then paint_vbar(parent) end
       if kind == 'h' and hbars[parent] then paint_hbar(parent) end
     end
@@ -700,7 +770,8 @@ local function begin_h(parent, mp)
   local orig = cursor_before_mouse(parent)
   vim.g.hscroll_dragging = true
   pcall(vim.api.nvim_win_set_cursor, parent, orig)
-  ensure_viewport(parent)
+  -- ensure_viewport(parent)
+  for _, w in ipairs(diff_group(parent)) do ensure_viewport(w) end
   g = hgeom(parent)
   local x = x_in_win(parent, mp)
   local grab
@@ -708,7 +779,8 @@ local function begin_h(parent, mp)
     grab = x - g.thumb_off
   else
     grab = math.floor(g.thumb_w / 2)
-    set_leftcol(parent, off_to_value(g.track, g.max_left, x - grab))
+    -- set_leftcol(parent, off_to_value(g.track, g.max_left, x - grab))
+    set_leftcol_group(parent, off_to_value(g.track, g.max_left, x - grab))
     paint_hbar(parent)
   end
   local bar = hbars[parent] and hbars[parent].win
@@ -765,7 +837,11 @@ local function htrack_hit(mp)
   if not compact_h() then return nil end
   local win = mp.winid
   if win == 0 or not hbars[win] or not vim.api.nvim_win_is_valid(win) then return nil end
-  if (mp.line or 0) ~= 0 then return nil end
+  -- if (mp.line or 0) ~= 0 then return nil end
+  -- winrow alone identifies the status line row (text rows are 1..height).
+  -- With a winbar (diffview sets one) getmousepos() reports a buffer line on
+  -- the status line row instead of 0, so the line test rejected every click
+  -- on the track of a diffview window.
   if (mp.winrow or 0) ~= vim.api.nvim_win_get_height(win) + 1 then return nil end
   return win
 end
